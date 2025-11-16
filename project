@@ -1,0 +1,143 @@
+// main.cpp
+#include <pcap/pcap.h>
+#include <iostream>
+#include <string>
+#include <csignal>
+#include "packet_parser.h"
+
+static volatile bool keep_running = true;
+pcap_t* handle = nullptr;
+pcap_dumper_t* pcap_dumper = nullptr;
+
+void intHandler(int) {
+    keep_running = false;
+    if (handle) pcap_breakloop(handle);
+}
+
+void usage(const char* prog) {
+    std::cout << "Usage: " << prog << " -i <interface> [-f <bpf-filter>] [-c <count>] [-w <save.pcap>]\n";
+    std::cout << "Example: sudo " << prog << " -i eth0 -f \"tcp port 80\" -c 100 -w out.pcap\n";
+}
+
+void packet_callback(u_char* user, const struct pcap_pkthdr* hdr, const u_char* packet) {
+    (void)user;
+    // Parse and print summary
+    PacketInfo info;
+    if (!parse_packet(packet, hdr->caplen, info)) {
+        std::cerr << "[!] Failed to parse packet\n";
+        return;
+    }
+
+    // Timestamp
+    char tbuf[64];
+    time_t sec = hdr->ts.tv_sec;
+    struct tm tm_info;
+    localtime_r(&sec, &tm_info);
+    strftime(tbuf, sizeof(tbuf), "%Y-%m-%d %H:%M:%S", &tm_info);
+
+    std::cout << "[" << tbuf << "." << hdr->ts.tv_usec << "] ";
+    std::cout << info.summary() << "  len=" << hdr->len << " cap=" << hdr->caplen << "\n";
+
+    // Print payload (truncated)
+    if (!info.payload.empty()) {
+        std::cout << format_payload(info.payload, 64) << "\n";
+    }
+
+    std::cout << std::string(80, '-') << "\n";
+
+    // Optionally write to dump file
+    if (pcap_dumper) {
+        pcap_dump((u_char*)pcap_dumper, hdr, packet);
+    }
+}
+
+int main(int argc, char* argv[]) {
+    std::string iface;
+    std::string filter_exp;
+    int count = 0; // 0 => infinite
+    std::string out_pcap;
+
+    if (argc == 1) { usage(argv[0]); return 1; }
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "-i" && i + 1 < argc) { iface = argv[++i]; }
+        else if (a == "-f" && i + 1 < argc) { filter_exp = argv[++i]; }
+        else if (a == "-c" && i + 1 < argc) { count = std::stoi(argv[++i]); }
+        else if (a == "-w" && i + 1 < argc) { out_pcap = argv[++i]; }
+        else { usage(argv[0]); return 1; }
+    }
+
+    if (iface.empty()) { std::cerr << "[-] Interface required (-i)\n"; usage(argv[0]); return 1; }
+
+    char errbuf[PCAP_ERRBUF_SIZE];
+    memset(errbuf, 0, sizeof(errbuf));
+
+    // Open live capture
+    int snaplen = 65535;
+    int promisc = 1;
+    int to_ms = 1000;
+    handle = pcap_open_live(iface.c_str(), snaplen, promisc, to_ms, errbuf);
+    if (!handle) {
+        std::cerr << "[-] pcap_open_live failed: " << errbuf << "\n";
+        return 1;
+    }
+
+    // Compile filter if provided
+    if (!filter_exp.empty()) {
+        bpf_program fp;
+        if (pcap_compile(handle, &fp, filter_exp.c_str(), 1, PCAP_NETMASK_UNKNOWN) == -1) {
+            std::cerr << "[-] pcap_compile failed: " << pcap_geterr(handle) << "\n";
+            pcap_close(handle);
+            return 1;
+        }
+        if (pcap_setfilter(handle, &fp) == -1) {
+            std::cerr << "[-] pcap_setfilter failed: " << pcap_geterr(handle) << "\n";
+            pcap_freecode(&fp);
+            pcap_close(handle);
+            return 1;
+        }
+        pcap_freecode(&fp);
+    }
+
+    // Open dumper if requested
+    if (!out_pcap.empty()) {
+        pcap_dumper = pcap_dump_open(handle, out_pcap.c_str());
+        if (!pcap_dumper) {
+            std::cerr << "[-] Failed to open dump file: " << pcap_geterr(handle) << "\n";
+            // continue without dumping
+        } else {
+            std::cout << "[+] Saving captured packets to: " << out_pcap << "\n";
+        }
+    }
+
+    // Setup ctrl-c handler
+    signal(SIGINT, intHandler);
+
+    std::cout << "[+] Listening on interface: " << iface << "\n";
+    if (!filter_exp.empty()) std::cout << "[+] Filter: " << filter_exp << "\n";
+    if (count > 0) std::cout << "[+] Packet count limit: " << count << "\n";
+
+    // Start capture loop
+    int res;
+    if (count > 0) {
+        res = pcap_loop(handle, count, packet_callback, nullptr);
+    } else {
+        res = pcap_loop(handle, -1, packet_callback, nullptr);
+    }
+
+    if (res == -1) {
+        std::cerr << "[-] pcap_loop failed: " << pcap_geterr(handle) << "\n";
+    } else if (res == -2) {
+        std::cout << "[*] Capture terminated by user\n";
+    } else {
+        std::cout << "[*] Capture complete\n";
+    }
+
+    if (pcap_dumper) {
+        pcap_dump_close(pcap_dumper);
+    }
+
+    pcap_close(handle);
+    return 0;
+}
